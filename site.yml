@@ -1,0 +1,266 @@
+---
+- name: FINAL WordPress Stack (HTTP → HTTPS + WORKING SFTP)
+  hosts: all
+  become: yes
+
+  vars_files:
+    - credentials.yml
+
+  vars:
+    php_fpm_service: php8.3-fpm
+    php_fpm_socket: /run/php/php8.3-fpm.sock
+    mysql_socket: /var/run/mysqld/mysqld.sock
+
+  handlers:
+    - name: Restart SSH
+      service:
+        name: ssh
+        state: restarted
+
+    - name: Restart Nginx
+      service:
+        name: nginx
+        state: restarted
+
+  tasks:
+
+  # ================= SYSTEM =================
+  - name: Update apt
+    apt:
+      update_cache: yes
+
+  - name: Install base packages
+    apt:
+      name:
+        - curl
+        - unzip
+        - ca-certificates
+      state: present
+
+  - name: Stop Apache if exists
+    service:
+      name: apache2
+      state: stopped
+      enabled: no
+    ignore_errors: yes
+
+  # ================= DATABASE =================
+  - name: Install MariaDB
+    apt:
+      name: mariadb-server
+      state: present
+
+  - name: Start MariaDB
+    service:
+      name: mariadb
+      state: started
+      enabled: yes
+
+  - name: Install python MySQL driver
+    apt:
+      name: python3-pymysql
+      state: present
+
+  - name: Create WordPress DB
+    mysql_db:
+      name: "{{ db_name }}"
+      state: present
+      login_unix_socket: "{{ mysql_socket }}"
+
+  - name: Create DB user
+    mysql_user:
+      name: "{{ db_user }}"
+      password: "{{ db_pass }}"
+      priv: "{{ db_name }}.*:ALL"
+      host: localhost
+      plugin: mysql_native_password
+      state: present
+      login_unix_socket: "{{ mysql_socket }}"
+
+  # ================= PHP =================
+  - name: Install PHP 8.3
+    apt:
+      name:
+        - php8.3-fpm
+        - php8.3-mysql
+        - php8.3-cli
+        - php8.3-curl
+        - php8.3-gd
+        - php8.3-mbstring
+        - php8.3-xml
+        - php8.3-zip
+      state: present
+
+  - name: Start PHP-FPM
+    service:
+      name: "{{ php_fpm_service }}"
+      state: started
+      enabled: yes
+
+  # ================= SSH / SFTP (FIXED) =================
+  - name: Force password authentication globally
+    lineinfile:
+      path: /etc/ssh/sshd_config
+      regexp: '^PasswordAuthentication'
+      line: 'PasswordAuthentication yes'
+    notify: Restart SSH
+
+  - name: Force internal-sftp
+    lineinfile:
+      path: /etc/ssh/sshd_config
+      regexp: '^Subsystem sftp'
+      line: 'Subsystem sftp internal-sftp'
+    notify: Restart SSH
+
+  - name: Create SFTP user
+    user:
+      name: "{{ username }}"
+      password: "{{ sftp_pass | password_hash('sha512') }}"
+      shell: /usr/sbin/nologin
+      create_home: yes
+
+  - name: Fix chroot ownership
+    file:
+      path: "/home/{{ username }}"
+      owner: root
+      group: root
+      mode: '0755'
+
+  - name: Create site public directory
+    file:
+      path: "/home/{{ username }}/{{ site_name }}/public"
+      state: directory
+      owner: "{{ username }}"
+      group: "{{ username }}"
+      mode: '0755'
+      recurse: yes
+
+  - name: Configure SFTP jail (PASSWORD ONLY)
+    blockinfile:
+      path: /etc/ssh/sshd_config
+      marker: "# {mark} SFTP {{ username }}"
+      block: |
+        Match User {{ username }}
+            ChrootDirectory /home/{{ username }}
+            ForceCommand internal-sftp -d /{{ site_name }}/public
+            PasswordAuthentication yes
+            PubkeyAuthentication no
+            AllowTcpForwarding no
+            X11Forwarding no
+    notify: Restart SSH
+
+  # ================= WORDPRESS =================
+  - name: Download WordPress
+    get_url:
+      url: https://wordpress.org/latest.tar.gz
+      dest: /tmp/wp.tar.gz
+
+  - name: Extract WordPress (NO nested folder)
+    unarchive:
+      src: /tmp/wp.tar.gz
+      dest: "/home/{{ username }}/{{ site_name }}/public"
+      extra_opts: [--strip-components=1]
+      remote_src: yes
+
+  - name: Create wp-config.php
+    copy:
+      dest: "/home/{{ username }}/{{ site_name }}/public/wp-config.php"
+      owner: "{{ username }}"
+      group: "{{ username }}"
+      mode: '0644'
+      content: |
+        <?php
+        define('DB_NAME', '{{ db_name }}');
+        define('DB_USER', '{{ db_user }}');
+        define('DB_PASSWORD', '{{ db_pass }}');
+        define('DB_HOST', 'localhost');
+        $table_prefix = 'wp_';
+        define('WP_DEBUG', false);
+        if (!defined('ABSPATH')) {
+            define('ABSPATH', __DIR__ . '/');
+        }
+        require_once ABSPATH . 'wp-settings.php';
+
+  # ================= NGINX =================
+  - name: Install Nginx
+    apt:
+      name: nginx
+      state: present
+
+  - name: Install phpMyAdmin
+    apt:
+      name: phpmyadmin
+      state: present
+
+  - name: phpMyAdmin snippet
+    copy:
+      dest: /etc/nginx/snippets/phpmyadmin.conf
+      content: |
+        location /phpmyadmin {
+            alias /usr/share/phpmyadmin/;
+            index index.php;
+        }
+        location ~ ^/phpmyadmin/(.+\.php)$ {
+            alias /usr/share/phpmyadmin/$1;
+            include fastcgi_params;
+            fastcgi_pass unix:{{ php_fpm_socket }};
+            fastcgi_param SCRIPT_FILENAME $request_filename;
+        }
+
+  - name: HTTP site
+    copy:
+      dest: /etc/nginx/sites-available/{{ site_name }}
+      content: |
+        server {
+            listen 80;
+            server_name {{ domain }};
+            root /home/{{ username }}/{{ site_name }}/public;
+            index index.php index.html;
+
+            include snippets/phpmyadmin.conf;
+
+            location / {
+                try_files $uri $uri/ /index.php?$args;
+            }
+
+            location ~ \.php$ {
+                include fastcgi_params;
+                fastcgi_pass unix:{{ php_fpm_socket }};
+                fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            }
+        }
+
+  - name: Enable site
+    file:
+      src: /etc/nginx/sites-available/{{ site_name }}
+      dest: /etc/nginx/sites-enabled/{{ site_name }}
+      state: link
+      force: yes
+
+  - name: Remove default site
+    file:
+      path: /etc/nginx/sites-enabled/default
+      state: absent
+
+  - name: Restart Nginx
+    service:
+      name: nginx
+      state: restarted
+
+  # ================= SSL =================
+  - name: Install Certbot
+    apt:
+      name:
+        - certbot
+        - python3-certbot-nginx
+      state: present
+
+  - name: Enable HTTPS (AUTO REDIRECT)
+    command: >
+      certbot --nginx
+      -d {{ domain }}
+      --agree-tos
+      -m {{ wp_admin_email }}
+      --non-interactive
+      --redirect
+
